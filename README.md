@@ -184,6 +184,15 @@ Open **System Settings** and navigate to:
 
 Select **"Yet Another Magic Lamp"** and click **Apply**. Click the configure button next to it to pick a preset or fine-tune the animation; changes apply immediately.
 
+
+# Disclaimer
+1. Use at your own risk!
+2. This is for educational and research purposes only!
+3. No responsibility taken for any local customizations of the git!
+> 
+<a href="https://artsandculture.google.com/experiment/viola-the-bird/nAEJVwNkp-FnrQ?cp=e30."><img src="https://images.pling.com/img/00/00/78/78/79/2160403/proxy-image1.jpeg"/></a>
+
+
 ### Contributing
 
 Contributions are welcome. For suggestions or ideas, please open an issue. For code contributions, run `clang-format` before submitting a pull request. Translations into further languages are welcome as well — see `src/kcm/Presets.h`.
