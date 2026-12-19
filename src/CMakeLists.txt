@@ -4,6 +4,9 @@ set(effect_SRCS
     Model.cc
     YetAnotherMagicLampEffect.cc
     plugin.cc
+    # Header-only inter-effect API, vendored from better-blur-dx-plus.
+    # Listed so it shows up in IDEs; it must NOT be moc'd or compiled separately.
+    BetterBlurDxApi.h
 )
 
 kconfig_add_kcfg_files(effect_SRCS

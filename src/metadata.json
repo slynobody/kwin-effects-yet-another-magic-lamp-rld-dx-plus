@@ -11,7 +11,7 @@
             }
         ],
         "Category": "Appearance",
-        "Description": "Animate minimizing windows with a configurable magic lamp",
+        "Description": "Animate minimizing windows with a configurable magic lamp // + betterblur-dx+-support",
         "Description[de]": "Fenster mit einer konfigurierbaren Wunderlampe minimieren",
         "Description[ru]": "Сворачивать окна настраиваемой волшебной лампой",
         "Description[uk]": "Згортати вікна налаштовуваною чарівною лампою",
@@ -19,10 +19,10 @@
         "Icon": "preferences-system-windows-effect-yetanothermagiclamp",
         "Id": "kwin4_effect_yetanothermagiclamp",
         "License": "GPL",
-        "Name": "Yet Another Magic Lamp",
-        "Name[de]": "Noch eine Wunderlampe",
-        "Name[ru]": "Ещё одна волшебная лампа",
-        "Name[uk]": "Ще одна чарівна лампа"
+        "Name": "Yet Another Magic Lamp+",
+        "Name[de]": "Noch eine Wunderlampe+",
+        "Name[ru]": "Ещё одна волшебная лампа+",
+        "Name[uk]": "Ще одна чарівна лампа+"
     },
     "org.kde.kwin.effect": {
         "exclusiveGroup": "minimize"

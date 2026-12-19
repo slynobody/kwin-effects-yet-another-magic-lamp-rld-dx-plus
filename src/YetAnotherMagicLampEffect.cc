@@ -110,17 +110,6 @@ static QRectF resolveIconGeometry(KWin::EffectWindow* w)
     // Icon is on the wrong screen. Find the best-matching dock on primaryScreen:
     // prefer the dock on the same edge as the source (so we pick the task bar,
     // not an unrelated status bar on screens with multiple panels).
-    // Determine which edge of the target screen the task-manager panel is on.
-    // Strategy: use screen-adjacency to mirror the source panel's relative position.
-    //   - Find which edge of the source screen faces the target screen (srcFacingEdge).
-    //   - Find which edge of the target screen faces the source screen (tgtFacingEdge).
-    //   - If source panel is on srcFacingEdge  → target panel is on tgtFacingEdge.
-    //   - If source panel is on the opposite edge (non-facing) → target panel is on
-    //     the opposite of tgtFacingEdge (i.e. the non-facing edge of the target screen).
-    //
-    // Example: upper screen (source) has task bar at TOP (non-facing, away from lower screen).
-    //   srcFacingEdge=Bottom, tgtFacingEdge=Top, sourceDockEdge=Top ≠ Bottom
-    //   → preferredEdge = opposite(Top) = Bottom  → picks the BOTTOM panel of lower screen ✓
     Direction preferredEdge = Direction::Bottom;
     if (sourceDock) {
         KWin::LogicalOutput* srcScreen = KWin::effects->screenAt(
@@ -236,6 +225,14 @@ enum ShapeCurve {
 
 YetAnotherMagicLampEffect::YetAnotherMagicLampEffect()
 {
+    // Better Blur DX mesh-provider handshake. Same pattern as
+    // WobblyWindowsEffect: the provider struct is owned by the effect and the
+    // static callback receives the effect back through `context`.
+    m_meshProvider.apiVersion = BetterBlurDxApi::Version;
+    m_meshProvider.structSize = sizeof(BetterBlurDxApi::MeshProvider);
+    m_meshProvider.context = reinterpret_cast<quintptr>(this);
+    m_meshProvider.buildMesh = &YetAnotherMagicLampEffect::buildMesh;
+
     reconfigure(ReconfigureAll);
 
     for (KWin::EffectWindow* w : KWin::effects->stackingOrder()) {
@@ -252,6 +249,17 @@ YetAnotherMagicLampEffect::YetAnotherMagicLampEffect()
 
 YetAnotherMagicLampEffect::~YetAnotherMagicLampEffect()
 {
+    // Plugin reload can destroy the effect while an animation is still running.
+    // RequestRole contains a pointer to m_meshProvider; clear it BEFORE this
+    // object dies so Better Blur DX can never invoke a stale mesh callback.
+    const auto windows = m_animations.keys();
+    for (KWin::EffectWindow* w : windows) {
+        if (w) {
+            clearMeshRequest(w);
+            unredirect(w);
+        }
+    }
+    m_animations.clear();
 }
 
 void YetAnotherMagicLampEffect::reconfigure(ReconfigureFlags flags)
@@ -367,7 +375,7 @@ void YetAnotherMagicLampEffect::reconfigure(ReconfigureFlags flags)
 #ifdef KWIN_PREPAINT_HAS_PRESENT_TIME
 void YetAnotherMagicLampEffect::prePaintScreen(KWin::ScreenPrePaintData& data, std::chrono::milliseconds presentTime)
 {
-    for (AnimationData& animData : m_animations) {
+    for (MagicLampAnimationData& animData : m_animations) {
         animData.model.advance(presentTime);
     }
 
@@ -387,7 +395,7 @@ void YetAnotherMagicLampEffect::prePaintWindow(KWin::RenderView* view, KWin::Eff
 void YetAnotherMagicLampEffect::prePaintScreen(KWin::ScreenPrePaintData& data)
 {
     const auto presentTime = KWinCompat::monotonicTimestamp();
-    for (AnimationData& animData : m_animations) {
+    for (MagicLampAnimationData& animData : m_animations) {
         animData.model.advance(presentTime);
     }
 
@@ -409,6 +417,10 @@ void YetAnotherMagicLampEffect::postPaintScreen()
 {
     for (auto it = m_animations.begin(); it != m_animations.end();) {
         if (it->model.done()) {
+            // Release the provider handoff together with the animation;
+            // leaving RequestRole set would make Better Blur DX keep routing
+            // this window through the (now stale) mesh path.
+            clearMeshRequest(it.key());
             unredirect(it.key());
             it = m_animations.erase(it);
         } else {
@@ -473,6 +485,117 @@ bool YetAnotherMagicLampEffect::supported()
     return false;
 }
 
+void YetAnotherMagicLampEffect::publishMeshRequest(KWin::EffectWindow* w)
+{
+    if (!w) {
+        return;
+    }
+    // Same contract as Better Wobbly Windows: clear the short-lived result
+    // role, then publish the provider. suppressDefaultComposite=true and
+    // requireFreshCache=true, exactly like the documented v1 handoff.
+    w->setData(BetterBlurDxApi::ResultRole, QVariant());
+    w->setData(BetterBlurDxApi::RequestRole,
+        BetterBlurDxApi::makeRequest(&m_meshProvider, true, true));
+}
+
+void YetAnotherMagicLampEffect::clearMeshRequest(KWin::EffectWindow* w)
+{
+    if (!w) {
+        return;
+    }
+    w->setData(BetterBlurDxApi::RequestRole, QVariant());
+    w->setData(BetterBlurDxApi::ResultRole, QVariant());
+}
+
+bool YetAnotherMagicLampEffect::buildMesh(quintptr context,
+    const BetterBlurDxApi::MeshBuildInput* input,
+    BetterBlurDxApi::MeshView* output)
+{
+    if (!context || !input || !output || input->renderScale <= 0.0
+        || input->textureWidth <= 0 || input->textureHeight <= 0) {
+        return false;
+    }
+
+    auto* effect = reinterpret_cast<YetAnotherMagicLampEffect*>(context);
+    auto* w = reinterpret_cast<KWin::EffectWindow*>(input->effectWindow);
+    auto* data = reinterpret_cast<KWin::WindowPaintData*>(input->windowPaintData);
+    if (!effect || !w || !data) {
+        return false;
+    }
+
+    const auto it = effect->m_animations.constFind(w);
+    if (it == effect->m_animations.constEnd()) {
+        return false;
+    }
+
+    // Build the SAME grid over the window that apply() deforms, so the blur
+    // mesh follows the lamp deformation exactly. Quads live in window-local
+    // logical coordinates (0..width, 0..height), like Model::apply expects.
+    const qreal width = std::max<qreal>(1.0, w->width());
+    const qreal height = std::max<qreal>(1.0, w->height());
+
+    KWin::WindowQuad base;
+    base[0] = KWin::WindowVertex(QPointF(0.0, 0.0), QPointF(0.0, 0.0));
+    base[1] = KWin::WindowVertex(QPointF(width, 0.0), QPointF(1.0, 0.0));
+    base[2] = KWin::WindowVertex(QPointF(width, height), QPointF(1.0, 1.0));
+    base[3] = KWin::WindowVertex(QPointF(0.0, height), QPointF(0.0, 1.0));
+
+    KWin::WindowQuadList grid;
+    grid.append(base);
+    grid = grid.makeGrid(effect->m_gridResolution);
+
+    KWin::WindowQuadList originalQuads = grid;
+    KWin::WindowQuadList quads = grid;
+    it->model.apply(quads);
+
+    const long quadCount = std::min(quads.count(), originalQuads.count());
+    if (quadCount <= 0) {
+        return false;
+    }
+
+    const qreal scale = input->renderScale;
+    const qreal windowLogicalX = w->x() + data->xTranslation();
+    const qreal windowLogicalY = w->y() + data->yTranslation();
+
+    auto& vertices = effect->m_meshVertices;
+    vertices.clear();
+    vertices.reserve(static_cast<size_t>(quadCount) * 6);
+
+    const auto writeVertex = [&](const KWin::WindowVertex& deformed, const KWin::WindowVertex& original) {
+        const qreal deformedLogicalX = windowLogicalX + deformed.x() * data->xScale();
+        const qreal deformedLogicalY = windowLogicalY + deformed.y() * data->yScale();
+        const qreal sourceLogicalX = windowLogicalX + original.x() * data->xScale();
+        const qreal sourceLogicalY = windowLogicalY + original.y() * data->yScale();
+
+        BetterBlurDxApi::MeshVertex vertex;
+        vertex.x = static_cast<float>(deformedLogicalX * scale);
+        vertex.y = static_cast<float>(deformedLogicalY * scale);
+        vertex.cacheX = static_cast<float>(sourceLogicalX - input->cacheOriginX);
+        vertex.cacheY = static_cast<float>(sourceLogicalY - input->cacheOriginY);
+        vertices.push_back(vertex);
+    };
+
+    // Two triangles per quad, same winding as the Better Wobbly provider:
+    // (0,2,3) and (0,1,2).
+    for (int qi = 0; qi < quadCount; ++qi) {
+        const KWin::WindowQuad& quad = quads[qi];
+        const KWin::WindowQuad& original = originalQuads[qi];
+        writeVertex(quad[0], original[0]);
+        writeVertex(quad[2], original[2]);
+        writeVertex(quad[3], original[3]);
+        writeVertex(quad[0], original[0]);
+        writeVertex(quad[1], original[1]);
+        writeVertex(quad[2], original[2]);
+    }
+
+    output->vertices = vertices.data();
+    output->vertexCount = static_cast<int>(vertices.size());
+    // Pass the model's fade so the deformed blur fades in sync with the window.
+    output->opacity = static_cast<float>(qBound(0.0, it->model.opacity(), 1.0));
+
+    return output->vertices && output->vertexCount > 0 && output->opacity > 0.0f;
+}
+
 void YetAnotherMagicLampEffect::slotWindowAdded(KWin::EffectWindow* w)
 {
     connect(w, &KWin::EffectWindow::minimizedChanged,
@@ -526,7 +649,7 @@ void YetAnotherMagicLampEffect::startMinimize(KWin::EffectWindow* w)
     }
 
     m_minimizeRetries.remove(w);
-    AnimationData& animData = m_animations[w];
+    MagicLampAnimationData& animData = m_animations[w];
     animData.model.setWindow(w);
     animData.model.setParameters(m_modelParameters);
     animData.model.setIconGeometry(resolveIconGeometry(w));
@@ -534,6 +657,12 @@ void YetAnotherMagicLampEffect::startMinimize(KWin::EffectWindow* w)
     animData.visibleRef = KWin::EffectWindowVisibleRef(w, KWin::EffectWindow::PAINT_DISABLED_BY_MINIMIZE);
 
     redirect(w);
+
+    // Ask Better Blur DX+ to composite its blur through our deformed mesh.
+    // If the effect is not installed, disabled, or declines the window through
+    // its blur policy, this is a no-op for the animation: the lamp effect has
+    // no standalone blur to fall back to, so nothing else is needed.
+    publishMeshRequest(w);
 
     KWin::effects->addRepaintFull();
 }
@@ -549,13 +678,15 @@ void YetAnotherMagicLampEffect::startUnminimize(KWin::EffectWindow* w)
         return;
     }
 
-    AnimationData& animData = m_animations[w];
+    MagicLampAnimationData& animData = m_animations[w];
     animData.model.setWindow(w);
     animData.model.setParameters(m_modelParameters);
     animData.model.setIconGeometry(resolveIconGeometry(w));
     animData.model.start(Model::AnimationKind::Unminimize);
 
     redirect(w);
+
+    publishMeshRequest(w);
 
     KWin::effects->addRepaintFull();
 }
@@ -564,6 +695,7 @@ void YetAnotherMagicLampEffect::slotWindowDeleted(KWin::EffectWindow* w)
 {
     m_pendingMinimize.remove(w);
     m_minimizeRetries.remove(w);
+    clearMeshRequest(w);
     m_animations.remove(w);
 }
 
@@ -573,6 +705,7 @@ void YetAnotherMagicLampEffect::slotActiveFullScreenEffectChanged()
         m_pendingMinimize.clear();
         m_minimizeRetries.clear();
         for (auto it = m_animations.constBegin(); it != m_animations.constEnd(); ++it) {
+            clearMeshRequest(it.key());
             unredirect(it.key());
         }
         m_animations.clear();

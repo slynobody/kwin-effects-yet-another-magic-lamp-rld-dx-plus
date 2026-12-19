@@ -22,13 +22,21 @@
 #include "Model.h"
 #include "common.h"
 
+// Better Blur DX inter-effect mesh API (header-only, no moc).
+// Do NOT include any header of the better-blur-dx-plus plugin itself:
+// the two effects communicate exclusively through EffectWindow data roles.
+#include "BetterBlurDxApi.h"
+
 // kwineffects
 #include <effect/offscreeneffect.h>
 
 // Qt
 #include <QPointer>
+#include <vector>
 
-struct AnimationData {
+// Renamed from AnimationData so this plugin can never collide with another
+// effect's AnimationData if both headers are ever visible in one TU.
+struct MagicLampAnimationData {
     Model model;
     KWin::EffectWindowVisibleRef visibleRef;
 };
@@ -45,6 +53,9 @@ public:
     // KWin 6.7 removed the presentation timestamp from the pre-paint hook
     // signatures. The CMake probe KWIN_PREPAINT_HAS_PRESENT_TIME picks the
     // signature that matches the installed KWin so `override` stays correct.
+    // Keep these #ifdefs EXACTLY in sync between this header and the .cc:
+    // a mismatch is what produces "no declaration matches
+    // YetAnotherMagicLampEffect::prePaintWindow(...)".
 #ifdef KWIN_PREPAINT_HAS_PRESENT_TIME
     void prePaintScreen(KWin::ScreenPrePaintData& data, std::chrono::milliseconds presentTime) override;
     void prePaintWindow(KWin::RenderView* view, KWin::EffectWindow* w, KWin::WindowPrePaintData& data, std::chrono::milliseconds presentTime) override;
@@ -66,7 +77,14 @@ public:
         KWin::WindowPaintData& data) override;
 
     bool isActive() const override;
-    int requestedEffectChainPosition() const override;
+
+    // Defined inline here ONLY. Do not define it again in the .cc file:
+    // a second out-of-line definition is what produces
+    // "no declaration matches 'int YetAnotherMagicLampEffect::requestedEffectChainPosition() const'".
+    int requestedEffectChainPosition() const override
+    {
+        return 50;
+    }
 
     static bool supported();
 
@@ -83,17 +101,26 @@ private:
     void startMinimize(KWin::EffectWindow* w);
     void startUnminimize(KWin::EffectWindow* w);
 
+    // Better Blur DX mesh-provider handoff. The provider object must outlive
+    // every published request, so it lives in the effect, and all published
+    // requests are cleared in the destructor before the object dies.
+    void publishMeshRequest(KWin::EffectWindow* w);
+    void clearMeshRequest(KWin::EffectWindow* w);
+    static bool buildMesh(quintptr context,
+                          const BetterBlurDxApi::MeshBuildInput* input,
+                          BetterBlurDxApi::MeshView* output);
+
     Model::Parameters m_modelParameters;
     int m_gridResolution;
 
-    QMap<KWin::EffectWindow*, AnimationData> m_animations;
+    BetterBlurDxApi::MeshProvider m_meshProvider;
+    // Backing storage for the mesh returned through MeshView. Better Blur DX
+    // copies the vertices during the callback, so a plain member buffer is fine.
+    std::vector<BetterBlurDxApi::MeshVertex> m_meshVertices;
+
+    QMap<KWin::EffectWindow*, MagicLampAnimationData> m_animations;
     // Windows waiting for iconGeometry to become valid before animation starts
     QMap<KWin::EffectWindow*, KWin::EffectWindowVisibleRef> m_pendingMinimize;
     // Number of retries spent waiting for a valid iconGeometry, per window
     QMap<KWin::EffectWindow*, int> m_minimizeRetries;
 };
-
-inline int YetAnotherMagicLampEffect::requestedEffectChainPosition() const
-{
-    return 50;
-}
